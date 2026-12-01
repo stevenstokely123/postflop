@@ -873,3 +873,8 @@ fn action_percent(
         _ => None,
     }
 }
+
+/// Multi-threaded build only: JS must `await initThreadPool(n)` once, after `init()`
+/// and before the first solve. Needs a cross-origin isolated page.
+#[cfg(feature = "threads")]
+pub use wasm_bindgen_rayon::init_thread_pool;
