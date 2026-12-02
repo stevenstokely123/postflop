@@ -72,8 +72,13 @@
 //! lock is generally very exploitable without it, and that gap is the cost of the lock,
 //! not a convergence failure.
 
-use crate::cfr::{read_write, Scratch};
+use crate::cfr::{read_write, Scratch, PAR_MIN_OUTCOMES};
 use crate::game::{Game, NodeInfo};
+
+#[cfg(feature = "parallel")]
+use crate::cfr::with_pooled_scratch;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 /// Read access to one fixed strategy profile — typically a solver's average strategy.
 pub trait StrategyProfile {
@@ -114,12 +119,12 @@ pub struct ExploitReport {
 
 /// Value to `hero` of best-responding to `profile`, in chips per hand.
 pub fn best_response_value<G: Game, P: StrategyProfile>(game: &G, hero: u8, profile: &P) -> f32 {
-    root_value(game, hero, profile, true)
+    root_value(game, hero, profile, true, None)
 }
 
 /// Value to `hero` when both players follow `profile`, in chips per hand.
 pub fn expected_value<G: Game, P: StrategyProfile>(game: &G, hero: u8, profile: &P) -> f32 {
-    root_value(game, hero, profile, false)
+    root_value(game, hero, profile, false, None)
 }
 
 /// Best-response values for both players plus the exploitability of `profile`.
@@ -139,6 +144,37 @@ pub fn exploitability<G: Game, P: StrategyProfile>(game: &G, profile: &P) -> Exp
             br[1] - expected_value(game, 1, profile),
         ]
     };
+    report(game, br, gain)
+}
+
+/// [`exploitability`] with the work spread over the rayon pool: the two players' walks
+/// run concurrently, and each forks at its outermost chance node. Every value is
+/// combined in the same order as the sequential walk, so the report is bit-identical.
+#[cfg(feature = "parallel")]
+pub fn exploitability_par<G, P>(game: &G, profile: &P) -> ExploitReport
+where
+    G: Game + Sync,
+    P: StrategyProfile + Sync,
+{
+    let both = |maximize: bool| {
+        let par = ParBr { game, profile, maximize };
+        rayon::join(
+            || root_value(game, 0, profile, maximize, Some(&par as &dyn ParChance)),
+            || root_value(game, 1, profile, maximize, Some(&par as &dyn ParChance)),
+        )
+    };
+    let (b0, b1) = both(true);
+    let br = [b0, b1];
+    let gain = if game.zero_sum() {
+        br
+    } else {
+        let (e0, e1) = both(false);
+        [br[0] - e0, br[1] - e1]
+    };
+    report(game, br, gain)
+}
+
+fn report<G: Game>(game: &G, br: [f32; 2], gain: [f32; 2]) -> ExploitReport {
     debug_assert!(
         gain[0] >= -1e-3 && gain[1] >= -1e-3,
         "a unilateral best response cannot lose to the profile it deviates from: gain {gain:?}"
@@ -168,11 +204,27 @@ pub fn subtree_values<G: Game, P: StrategyProfile>(
     maximize: bool,
     out: &mut [f32],
 ) {
+    subtree_values_with(game, node, hero, profile, opp_reach, maximize, out, None);
+}
+
+/// [`subtree_values`], optionally forking at the outermost chance node through `par`.
+#[allow(clippy::too_many_arguments)]
+fn subtree_values_with<G: Game, P: StrategyProfile>(
+    game: &G,
+    node: u32,
+    hero: u8,
+    profile: &P,
+    opp_reach: &[f32],
+    maximize: bool,
+    out: &mut [f32],
+    par: Option<&dyn ParChance>,
+) {
     debug_assert_eq!(opp_reach.len(), game.combo_count(node, 1 - hero));
     debug_assert_eq!(out.len(), game.combo_count(node, hero));
     let (on, hn) = (opp_reach.len(), out.len());
 
-    let mut br = Br { game, profile, scratch: Scratch::new(), maximize };
+    let mut scratch = Scratch::new();
+    let mut br = Br { game, profile, scratch: &mut scratch, maximize, par };
     let o_off = br.scratch.alloc(on);
     let v_off = br.scratch.alloc(hn);
     br.scratch.buf[o_off..o_off + on].copy_from_slice(opp_reach);
@@ -180,11 +232,17 @@ pub fn subtree_values<G: Game, P: StrategyProfile>(
     out.copy_from_slice(&br.scratch.buf[v_off..v_off + hn]);
 }
 
-fn root_value<G: Game, P: StrategyProfile>(game: &G, hero: u8, profile: &P, maximize: bool) -> f32 {
+fn root_value<G: Game, P: StrategyProfile>(
+    game: &G,
+    hero: u8,
+    profile: &P,
+    maximize: bool,
+    par: Option<&dyn ParChance>,
+) -> f32 {
     let root = game.root();
     let hn = game.combo_count(root, hero);
     let mut values = vec![0.0f32; hn];
-    subtree_values(
+    subtree_values_with(
         game,
         root,
         hero,
@@ -192,6 +250,7 @@ fn root_value<G: Game, P: StrategyProfile>(game: &G, hero: u8, profile: &P, maxi
         game.root_weights(1 - hero),
         maximize,
         &mut values,
+        par,
     );
 
     let mut total = 0.0f32;
@@ -201,11 +260,73 @@ fn root_value<G: Game, P: StrategyProfile>(game: &G, hero: u8, profile: &P, maxi
     total / game.normalizer()
 }
 
+/// Computes the value vectors of every outcome of one chance node, in outcome order —
+/// the hook through which the walk below forks without itself requiring `Sync`.
+trait ParChance {
+    /// One value vector per outcome `k` of chance `node`, each `combo_count(child_k,
+    /// hero)` long. `parent` is the calling walk's arena and `o_off` the opponent's reach
+    /// at `node` within it.
+    fn outcomes(
+        &self,
+        node: u32,
+        hero: u8,
+        num_outcomes: usize,
+        parent: &[f32],
+        o_off: usize,
+    ) -> Vec<Vec<f32>>;
+}
+
+/// The parallel [`ParChance`]: one rayon task per outcome, each walking its subtree
+/// sequentially in a pooled arena.
+#[cfg(feature = "parallel")]
+struct ParBr<'a, G, P> {
+    game: &'a G,
+    profile: &'a P,
+    maximize: bool,
+}
+
+#[cfg(feature = "parallel")]
+impl<G: Game + Sync, P: StrategyProfile + Sync> ParChance for ParBr<'_, G, P> {
+    fn outcomes(
+        &self,
+        node: u32,
+        hero: u8,
+        num_outcomes: usize,
+        parent: &[f32],
+        o_off: usize,
+    ) -> Vec<Vec<f32>> {
+        let (g, profile, maximize) = (self.game, self.profile, self.maximize);
+        (0..num_outcomes)
+            .into_par_iter()
+            .map(|k| {
+                with_pooled_scratch(|sc, _| {
+                    let edge = g.chance_outcome(node, k);
+                    let map_h = edge.parent_of_child[hero as usize];
+                    let map_o = edge.parent_of_child[(1 - hero) as usize];
+                    let (chn, con) = (map_h.len(), map_o.len());
+                    sc.top = 0;
+                    let co = sc.alloc(con);
+                    let cout = sc.alloc(chn);
+                    for (t, &p) in map_o.iter().enumerate() {
+                        sc.buf[co + t] = parent[o_off + p as usize] * edge.weight;
+                    }
+                    let mut br = Br { game: g, profile, scratch: sc, maximize, par: None };
+                    br.walk(edge.child, hero, co, con, cout, chn);
+                    sc.buf[cout..cout + chn].to_vec()
+                })
+            })
+            .collect()
+    }
+}
+
 struct Br<'a, G: Game, P: StrategyProfile> {
     game: &'a G,
     profile: &'a P,
-    scratch: Scratch,
+    scratch: &'a mut Scratch,
     maximize: bool,
+    /// Set only on the top-level walk of a parallel measurement: the outermost chance
+    /// node forks through it, and the per-outcome walks it starts carry `None`.
+    par: Option<&'a dyn ParChance>,
 }
 
 impl<G: Game, P: StrategyProfile> Br<'_, G, P> {
@@ -240,6 +361,19 @@ impl<G: Game, P: StrategyProfile> Br<'_, G, P> {
             NodeInfo::Terminal => {
                 let (r, w) = read_write(&mut self.scratch.buf, o_off, on, out, hn);
                 g.terminal_utility(node, hero, r, w);
+            }
+            NodeInfo::Chance { num_outcomes } if num_outcomes >= PAR_MIN_OUTCOMES && self.par.is_some() => {
+                // Fork, then reduce in ascending outcome order: the same additions in the
+                // same order as the sequential branch below, so `out` is bit-identical.
+                let par = self.par.expect("checked by the guard");
+                let results = par.outcomes(node, hero, num_outcomes, &self.scratch.buf, o_off);
+                self.scratch.zero(out, hn);
+                for (k, vals) in results.iter().enumerate() {
+                    let map_h = g.chance_outcome(node, k).parent_of_child[hero as usize];
+                    for (t, &p) in map_h.iter().enumerate() {
+                        self.scratch.buf[out + p as usize] += vals[t];
+                    }
+                }
             }
             NodeInfo::Chance { num_outcomes } => {
                 self.scratch.zero(out, hn);

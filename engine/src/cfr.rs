@@ -28,9 +28,17 @@
 //!
 //! The traversal forks at **chance nodes** — the 49 turn cards, the 48 river cards —
 //! and only at the *outermost* one on any path ([`PAR_MIN_OUTCOMES`] outcomes or more),
-//! which on a flop tree is a turn node with 49 fat, well-balanced subtrees. Inner
-//! per-combo loops stay flat sequential `f32` loops so they keep vectorizing; nothing
-//! below the fork is parallel.
+//! which on a flop tree is a turn node with 49 fat, well-balanced subtrees. Above that
+//! chance node it also forks at every **decision node** whose subtree contains one, so
+//! the betting lines leading to the different chance nodes run concurrently instead of
+//! one after another (each line used to be a separate fork-and-wait). Inner per-combo
+//! loops stay flat sequential `f32` loops so they keep vectorizing; nothing below the
+//! outermost chance fork is parallel.
+//!
+//! A whole iteration (both half-iterations, the discount and any exploitability
+//! report) runs inside one `rayon::scope`, so every fork above is a cheap in-pool
+//! split rather than a cold hand-off from an outside thread — which in a browser means
+//! a blocking `Atomics.wait` and a worker wake-up per fork.
 //!
 //! Two properties make the result **bit-identical to the sequential walk**, and hence
 //! identical for any thread count:
@@ -40,11 +48,15 @@
 //!    (`out[parent_of_child[k]] += child[k]`) then runs on the main thread in ascending
 //!    outcome order — exactly the order the sequential loop used. Float addition is not
 //!    associative, so this fixed order is the whole game.
+//!    A decision-node fork follows the same rule: each action's child value vector is
+//!    computed into its own buffer and combined on the forking thread in ascending
+//!    action order, exactly as the sequential loop does.
 //! 2. **Disjoint storage writes.** See [`Store`]. No atomics, no locks, no reduction
 //!    over regrets.
 //!
-//! The best-response walk in [`crate::br`] is still sequential; with a coarse
-//! `report_every` it is a small share of a solve.
+//! The DCFR discount is an elementwise multiply, so splitting it into chunks across
+//! threads cannot change a single bit. The best-response walk in [`crate::br`] forks at
+//! the outermost chance node with the same map / ordered-reduce pattern.
 
 use std::slice;
 
@@ -60,6 +72,101 @@ use crate::game::{Game, NodeInfo};
 /// Real runouts have 48 or 49; toy games (and any future 2- or 3-way chance node) stay
 /// on the sequential path, where rayon's fork overhead would swamp the subtree.
 pub const PAR_MIN_OUTCOMES: usize = 8;
+
+/// Elements per task when the DCFR discount is split across threads.
+#[cfg(feature = "parallel")]
+const DISCOUNT_CHUNK: usize = 1 << 15;
+
+/// Applies `op` to every element block of `v` — split across the rayon pool with the
+/// `parallel` feature, in one call without it. Only for elementwise work, where the
+/// split cannot change any result.
+#[inline]
+fn for_each_chunk(v: &mut [f32], op: impl Fn(&mut [f32]) + Sync + Send) {
+    #[cfg(feature = "parallel")]
+    v.par_chunks_mut(DISCOUNT_CHUNK).for_each(op);
+    #[cfg(not(feature = "parallel"))]
+    op(v);
+}
+
+/// Runs `f` with a [`Scratch`] arena and a codec buffer borrowed from a per-thread
+/// pool, so parallel tasks reuse grown buffers across forks and iterations instead of
+/// allocating fresh ones each time.
+///
+/// A pool (not a single per-thread arena) because rayon may run another task on this
+/// thread while `f` waits inside a nested join; that task simply takes a second arena.
+/// Arena contents are unspecified on entry, as with [`Scratch::alloc`].
+#[cfg(feature = "parallel")]
+pub(crate) fn with_pooled_scratch<R>(f: impl FnOnce(&mut Scratch, &mut Vec<f32>) -> R) -> R {
+    use std::cell::RefCell;
+    thread_local! {
+        static POOL: RefCell<Vec<(Scratch, Vec<f32>)>> = RefCell::new(Vec::new());
+    }
+    let (mut sc, mut dec) = POOL
+        .with(|p| p.borrow_mut().pop())
+        .unwrap_or_else(|| (Scratch::new(), Vec::new()));
+    let r = f(&mut sc, &mut dec);
+    POOL.with(|p| p.borrow_mut().push((sc, dec)));
+    r
+}
+
+/// Per node: whether the traversal may fork there — true for a decision node whose
+/// subtree contains a chance node with at least [`PAR_MIN_OUTCOMES`] outcomes, and for
+/// such a chance node itself.
+///
+/// Forking at a decision node is sound only if no decision node is reachable along two
+/// paths (see [`Store`]). Every tree this crate builds is a true tree, but the check is
+/// cheap, so it is made rather than assumed: if any decision node turns out to be
+/// shared, decision-node forking is switched off entirely and the traversal falls back
+/// to forking at chance nodes only, as before.
+fn fork_points<G: Game>(g: &G) -> Vec<bool> {
+    let n = g.num_nodes();
+    let mut below = vec![false; n];
+    let mut seen = vec![false; n];
+    let mut shared = false;
+
+    fn visit<G: Game>(
+        g: &G,
+        node: u32,
+        below: &mut [bool],
+        seen: &mut [bool],
+        shared: &mut bool,
+    ) -> bool {
+        let i = node as usize;
+        if seen[i] {
+            if matches!(g.node(node), NodeInfo::Decision { .. }) {
+                *shared = true;
+            }
+            return below[i];
+        }
+        seen[i] = true;
+        let has = match g.node(node) {
+            NodeInfo::Terminal => false,
+            NodeInfo::Chance { num_outcomes } => {
+                let mut any = num_outcomes >= PAR_MIN_OUTCOMES;
+                for k in 0..num_outcomes {
+                    // `|=` on bool does not short-circuit: every child is visited.
+                    any |= visit(g, g.chance_outcome(node, k).child, below, seen, shared);
+                }
+                any
+            }
+            NodeInfo::Decision { num_actions, .. } => {
+                let mut any = false;
+                for a in 0..num_actions {
+                    any |= visit(g, g.child(node, a), below, seen, shared);
+                }
+                any
+            }
+        };
+        below[i] = has;
+        has
+    }
+
+    visit(g, g.root(), &mut below, &mut seen, &mut shared);
+    if shared {
+        below.fill(false);
+    }
+    below
+}
 
 /// Discounting schedule. Defaults are the DCFR paper's recommended `1.5 / 0 / 2`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -276,11 +383,11 @@ impl Array {
     /// max-abs and the payload is already correct. Exact, and no requantization error.
     fn scale_all(&mut self, f: f32) {
         match self {
-            Array::F32(v) => {
-                for x in v.iter_mut() {
+            Array::F32(v) => for_each_chunk(v, |c| {
+                for x in c.iter_mut() {
                     *x *= f;
                 }
-            }
+            }),
             Array::I16 { scales, .. } => {
                 for s in scales.iter_mut() {
                     *s *= f;
@@ -375,19 +482,25 @@ impl ArrayPtr {
 ///
 /// * The solver lays storage out with one disjoint `[off, off + size)` block per
 ///   decision node (see [`Solver::new`]), so two distinct nodes never share a slot.
-/// * Tasks are forked one per outcome of a single chance node, and the tree builds a
-///   **distinct subtree per chance outcome** — no node is reachable from two outcomes of
-///   the same chance node. So task `k` writes only nodes in subtree `k`, and the subtrees
-///   are node-disjoint.
+/// * Every fork is over the children of **one** node — the outcomes of a chance node or
+///   the actions of a decision node — and the tree builds a **distinct subtree per
+///   child**: no decision node is reachable along two paths ([`fork_points`] checks
+///   this and disables decision-node forks if it ever fails). So task `k` writes only
+///   nodes in subtree `k`, and sibling subtrees are node-disjoint.
+/// * Forks nest (a decision task can fork again at a deeper decision or chance node),
+///   but a nested fork splits one task's own subtree, so every pair of concurrently
+///   running tasks still owns disjoint subtrees.
+/// * The forking node's own region is read before the fork and written after the join,
+///   never while its child tasks run, and no task's subtree contains it.
 /// * Alternating updates mean a half-iteration writes only the *traversing* player's
 ///   nodes, which shrinks the write set further but is not needed for the argument.
 /// * The parent's own frames (`self.scratch`, the reduction buffer) are never handed to a
 ///   task; each task allocates its own [`Scratch`].
 ///
 /// Hence at most one live `&mut` exists for any byte at any time, which is what the
-/// aliasing rules actually require. Widening the fork beyond one chance node's outcomes
-/// — e.g. forking two chance nodes at once, or reusing a `Store` across a decision edge
-/// — would break the second bullet and is not done anywhere.
+/// aliasing rules actually require. A fork whose tasks are *not* the children of a
+/// single node — e.g. one task per (chance node, outcome) pair drawn from different
+/// branches without regard to ancestry — would need its own disjointness argument.
 /// Under [`StorageMode::I16`] the same argument covers the per-node scale tables: a
 /// region's scale lives at `scales[node]`, so two distinct nodes never share a scale
 /// slot either, and a task writes only the scales of the nodes it owns.
@@ -544,6 +657,9 @@ pub struct Solver<G: Game> {
     offsets: Vec<u32>,
     /// Per node: `num_actions * combo_count(node, acting player)`, 0 for non-decision.
     sizes: Vec<u32>,
+    /// Per node: whether the traversal may fork there. See [`fork_points`].
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    par_below: Vec<bool>,
     regrets: Array,
     strat_sum: Array,
     scratch: Scratch,
@@ -594,10 +710,12 @@ impl<G: Game> Solver<G> {
                 total += size;
             }
         }
+        let par_below = fork_points(&game);
         Solver {
             game,
             offsets,
             sizes,
+            par_below,
             regrets: Array::new(mode, total, n),
             strat_sum: Array::new(mode, total, n),
             scratch: Scratch::new(),
@@ -654,10 +772,13 @@ impl<G: Game> Solver<G> {
         self.strat_sum.scale_all(strat);
 
         // Regrets take different factors either side of zero, so they need the values.
+        // Elementwise, so splitting the array across threads changes nothing.
         if let Array::F32(r) = &mut self.regrets {
-            for r in r.iter_mut() {
-                *r *= if *r > 0.0 { pos } else { neg };
-            }
+            for_each_chunk(r, |c| {
+                for r in c.iter_mut() {
+                    *r *= if *r > 0.0 { pos } else { neg };
+                }
+            });
             return;
         }
         // Compressed: the scale is per region, so go region by region — decode, apply
@@ -682,9 +803,9 @@ impl<G: Game> Solver<G> {
 }
 
 /// The iteration itself. `Sync` is required because the traversal hands `&G` to rayon
-/// tasks at chance nodes; every `Game` in this crate satisfies it (they are plain
-/// read-only tables built once).
-impl<G: Game + Sync> Solver<G> {
+/// tasks, and `Send` because a whole iteration runs inside the rayon pool; every `Game`
+/// in this crate satisfies both (they are plain read-only tables built once).
+impl<G: Game + Sync + Send> Solver<G> {
     /// Runs `iterations` DCFR iterations.
     ///
     /// When `report_every > 0`, `report` is called after every `report_every`-th
@@ -700,15 +821,48 @@ impl<G: Game + Sync> Solver<G> {
     ) {
         for _ in 0..iterations {
             self.iteration += 1;
-            for hero in 0..2u8 {
-                self.iterate(hero, params);
-            }
-            self.discount(params);
-            if report_every > 0 && self.iteration.is_multiple_of(report_every) {
-                let r = self.exploitability();
+            let measure = report_every > 0 && self.iteration.is_multiple_of(report_every);
+            // `report` is called here, on the caller's thread, never from a pool worker:
+            // in the browser it is a JS callback that belongs to the calling worker.
+            if let Some(r) = self.step(params, measure) {
                 report(self.iteration, r.chips, r.pct_of_pot);
             }
         }
+    }
+
+    /// One full iteration — both half-iterations and the discount — plus the
+    /// exploitability measurement when `measure` is set.
+    ///
+    /// With the `parallel` feature the whole step runs inside one `rayon::scope`, so
+    /// every fork in it is an in-pool split instead of a cold hand-off from this thread.
+    fn step(&mut self, params: &DcfrParams, measure: bool) -> Option<ExploitReport> {
+        #[cfg(feature = "parallel")]
+        {
+            let this = &mut *self;
+            rayon::scope(move |_| this.step_body(params, measure))
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            self.step_body(params, measure)
+        }
+    }
+
+    fn step_body(&mut self, params: &DcfrParams, measure: bool) -> Option<ExploitReport> {
+        for hero in 0..2u8 {
+            self.iterate(hero, params);
+        }
+        self.discount(params);
+        measure.then(|| self.measure())
+    }
+
+    /// [`Solver::exploitability`], with the best-response walks forked across the pool
+    /// when the `parallel` feature is on. Bit-identical to the sequential measure.
+    fn measure(&self) -> ExploitReport {
+        #[cfg(feature = "parallel")]
+        let r = br::exploitability_par(&self.game, &self.average());
+        #[cfg(not(feature = "parallel"))]
+        let r = self.exploitability();
+        r
     }
 
     /// One alternating half-iteration: update `hero`'s regrets and strategy sums
@@ -732,6 +886,7 @@ impl<G: Game + Sync> Solver<G> {
             store,
             offsets: &self.offsets,
             sizes: &self.sizes,
+            par_below: &self.par_below,
             scratch: &mut self.scratch,
             dec: &mut self.codec,
             floor: params.floor_regrets_at_zero,
@@ -832,6 +987,9 @@ struct Cfr<'a, G: Game> {
     /// only while the `Game` honours the decision-edge invariant, so [`Cfr::region`]
     /// checks it before any `Store` access. See [`Cfr::region`].
     sizes: &'a [u32],
+    /// Per node: whether this traversal may fork there ([`fork_points`]).
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    par_below: &'a [bool],
     scratch: &'a mut Scratch,
     /// `f32` staging for the region codec under [`StorageMode::I16`], reused across
     /// node visits. A separate field from `scratch` so a decoded region and the
@@ -839,16 +997,16 @@ struct Cfr<'a, G: Game> {
     /// it needs no stack discipline. Stays empty in `f32` mode.
     dec: &'a mut Vec<f32>,
     floor: bool,
-    /// Whether this context is still allowed to fork at a chance node. True on the main
-    /// thread, false inside a task — only the outermost chance node on a path forks, so
-    /// there is exactly one fork level and the disjointness argument in [`Store`] holds.
+    /// Whether this context may still fork. True at the root and inside decision-node
+    /// tasks, false inside a chance-node task — so only the outermost chance node on a
+    /// path forks, and everything below it runs sequentially in that task.
     ///
     /// Only the `parallel` feature reads it; without rayon every walk is sequential.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     fork: bool,
 }
 
-impl<G: Game + Sync> Cfr<'_, G> {
+impl<G: Game + Sync + Send> Cfr<'_, G> {
     /// Length of decision `node`'s storage region, checked against `want` — the length
     /// this traversal derived from the reach vector it is carrying.
     ///
@@ -894,15 +1052,15 @@ impl<G: Game + Sync> Cfr<'_, G> {
             #[cfg(feature = "parallel")]
             NodeInfo::Chance { num_outcomes } if self.fork && num_outcomes >= PAR_MIN_OUTCOMES => {
                 // PARALLEL MAP: one task per outcome, each with its own arena and its own
-                // node-disjoint slice of storage (see `Store`). `map_init` keeps one arena
-                // per rayon worker alive across the outcomes it happens to take, so the
-                // steady state allocates only the returned value vectors.
-                let (store, offsets, sizes, floor) =
-                    (self.store, self.offsets, self.sizes, self.floor);
+                // node-disjoint slice of storage (see `Store`). Arenas come from the
+                // per-thread pool, so the steady state allocates only the returned value
+                // vectors.
+                let (store, offsets, sizes, par_below, floor) =
+                    (self.store, self.offsets, self.sizes, self.par_below, self.floor);
                 let parent: &[f32] = &self.scratch.buf;
                 let results: Vec<Vec<f32>> = (0..num_outcomes)
                     .into_par_iter()
-                    .map_init(|| (Scratch::new(), Vec::new()), |(sc, dec), k| {
+                    .map(|k| with_pooled_scratch(|sc, dec| {
                         let edge = g.chance_outcome(node, k);
                         let map_h = edge.parent_of_child[hero as usize];
                         let map_o = edge.parent_of_child[(1 - hero) as usize];
@@ -922,6 +1080,7 @@ impl<G: Game + Sync> Cfr<'_, G> {
                             store,
                             offsets,
                             sizes,
+                            par_below,
                             scratch: sc,
                             dec,
                             floor,
@@ -929,7 +1088,7 @@ impl<G: Game + Sync> Cfr<'_, G> {
                         };
                         ctx.walk(edge.child, hero, ch, chn, co, con, cout);
                         sc.buf[cout..cout + chn].to_vec()
-                    })
+                    }))
                     .collect();
 
                 // SEQUENTIAL REDUCE, ascending outcome order — the same order and the same
@@ -1005,15 +1164,20 @@ impl<G: Game + Sync> Cfr<'_, G> {
                         }
                     },
                 }
-                for a in 0..num_actions {
-                    let save = self.scratch.top;
-                    let ch = self.scratch.alloc(hn);
-                    for i in 0..hn {
-                        self.scratch.buf[ch + i] =
-                            self.scratch.buf[h_off + i] * self.scratch.buf[sig + a * hn + i];
+                if self.forks_at(node, num_actions) {
+                    #[cfg(feature = "parallel")]
+                    self.hero_children_par(node, hero, num_actions, sig, h_off, hn, o_off, on, evs);
+                } else {
+                    for a in 0..num_actions {
+                        let save = self.scratch.top;
+                        let ch = self.scratch.alloc(hn);
+                        for i in 0..hn {
+                            self.scratch.buf[ch + i] =
+                                self.scratch.buf[h_off + i] * self.scratch.buf[sig + a * hn + i];
+                        }
+                        self.walk(g.child(node, a), hero, ch, hn, o_off, on, evs + a * hn);
+                        self.scratch.top = save;
                     }
-                    self.walk(g.child(node, a), hero, ch, hn, o_off, on, evs + a * hn);
-                    self.scratch.top = save;
                 }
                 if locked.is_some() {
                     // Value only. Freezing the regret and strategy-sum updates is the
@@ -1109,22 +1273,150 @@ impl<G: Game + Sync> Cfr<'_, G> {
                         }
                     },
                 }
-                self.scratch.zero(out, hn);
-                for a in 0..num_actions {
-                    let save = self.scratch.top;
-                    let co = self.scratch.alloc(on);
-                    let tmp = self.scratch.alloc(hn);
-                    for i in 0..on {
-                        self.scratch.buf[co + i] =
-                            self.scratch.buf[o_off + i] * self.scratch.buf[sig + a * on + i];
+                if self.forks_at(node, num_actions) {
+                    #[cfg(feature = "parallel")]
+                    self.opp_children_par(node, hero, num_actions, sig, h_off, hn, o_off, on, out);
+                } else {
+                    self.scratch.zero(out, hn);
+                    for a in 0..num_actions {
+                        let save = self.scratch.top;
+                        let co = self.scratch.alloc(on);
+                        let tmp = self.scratch.alloc(hn);
+                        for i in 0..on {
+                            self.scratch.buf[co + i] =
+                                self.scratch.buf[o_off + i] * self.scratch.buf[sig + a * on + i];
+                        }
+                        self.walk(g.child(node, a), hero, h_off, hn, co, on, tmp);
+                        for i in 0..hn {
+                            self.scratch.buf[out + i] += self.scratch.buf[tmp + i];
+                        }
+                        self.scratch.top = save;
                     }
-                    self.walk(g.child(node, a), hero, h_off, hn, co, on, tmp);
-                    for i in 0..hn {
-                        self.scratch.buf[out + i] += self.scratch.buf[tmp + i];
-                    }
-                    self.scratch.top = save;
                 }
                 self.scratch.top = base;
+            }
+        }
+    }
+
+    /// Whether to fork across the actions of decision `node`: only above the outermost
+    /// chance fork, and only where a chance fork lies below ([`fork_points`]).
+    #[inline]
+    fn forks_at(&self, node: u32, num_actions: usize) -> bool {
+        #[cfg(feature = "parallel")]
+        {
+            self.fork && num_actions > 1 && self.par_below[node as usize]
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            let _ = (node, num_actions);
+            false
+        }
+    }
+
+    /// Hero-node fork: each action's child value vector is computed in its own task and
+    /// copied into `evs` in action order. The child sees exactly the reach vectors the
+    /// sequential loop hands it, so `evs` — and everything computed from it — is
+    /// bit-identical.
+    #[cfg(feature = "parallel")]
+    #[allow(clippy::too_many_arguments)]
+    fn hero_children_par(
+        &mut self,
+        node: u32,
+        hero: u8,
+        num_actions: usize,
+        sig: usize,
+        h_off: usize,
+        hn: usize,
+        o_off: usize,
+        on: usize,
+        evs: usize,
+    ) {
+        let g = self.game;
+        let (store, offsets, sizes, par_below, floor) =
+            (self.store, self.offsets, self.sizes, self.par_below, self.floor);
+        let parent: &[f32] = &self.scratch.buf;
+        let results: Vec<Vec<f32>> = (0..num_actions)
+            .into_par_iter()
+            .map(|a| with_pooled_scratch(|sc, dec| {
+                sc.top = 0;
+                let ch = sc.alloc(hn);
+                let co = sc.alloc(on);
+                let cout = sc.alloc(hn);
+                for i in 0..hn {
+                    sc.buf[ch + i] = parent[h_off + i] * parent[sig + a * hn + i];
+                }
+                sc.buf[co..co + on].copy_from_slice(&parent[o_off..o_off + on]);
+                let mut ctx = Cfr {
+                    game: g,
+                    store,
+                    offsets,
+                    sizes,
+                    par_below,
+                    scratch: sc,
+                    dec,
+                    floor,
+                    fork: true,
+                };
+                ctx.walk(g.child(node, a), hero, ch, hn, co, on, cout);
+                sc.buf[cout..cout + hn].to_vec()
+            }))
+            .collect();
+        for (a, vals) in results.iter().enumerate() {
+            self.scratch.buf[evs + a * hn..evs + (a + 1) * hn].copy_from_slice(vals);
+        }
+    }
+
+    /// Opponent-node fork: each action's child value vector is computed in its own task,
+    /// then summed into `out` in ascending action order — the same additions in the same
+    /// order as the sequential loop, so `out` is bit-identical.
+    #[cfg(feature = "parallel")]
+    #[allow(clippy::too_many_arguments)]
+    fn opp_children_par(
+        &mut self,
+        node: u32,
+        hero: u8,
+        num_actions: usize,
+        sig: usize,
+        h_off: usize,
+        hn: usize,
+        o_off: usize,
+        on: usize,
+        out: usize,
+    ) {
+        let g = self.game;
+        let (store, offsets, sizes, par_below, floor) =
+            (self.store, self.offsets, self.sizes, self.par_below, self.floor);
+        let parent: &[f32] = &self.scratch.buf;
+        let results: Vec<Vec<f32>> = (0..num_actions)
+            .into_par_iter()
+            .map(|a| with_pooled_scratch(|sc, dec| {
+                sc.top = 0;
+                let ch = sc.alloc(hn);
+                let co = sc.alloc(on);
+                let tmp = sc.alloc(hn);
+                sc.buf[ch..ch + hn].copy_from_slice(&parent[h_off..h_off + hn]);
+                for i in 0..on {
+                    sc.buf[co + i] = parent[o_off + i] * parent[sig + a * on + i];
+                }
+                let mut ctx = Cfr {
+                    game: g,
+                    store,
+                    offsets,
+                    sizes,
+                    par_below,
+                    scratch: sc,
+                    dec,
+                    floor,
+                    fork: true,
+                };
+                ctx.walk(g.child(node, a), hero, ch, hn, co, on, tmp);
+                sc.buf[tmp..tmp + hn].to_vec()
+            }))
+            .collect();
+        self.scratch.zero(out, hn);
+        for vals in &results {
+            for i in 0..hn {
+                self.scratch.buf[out + i] += vals[i];
             }
         }
     }
