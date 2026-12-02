@@ -23,8 +23,8 @@
 //! hand rather than chips times total joint range mass.
 //!
 //! In a raked game the two terminal utilities sum to minus the rake instead of zero, so
-//! the sum is offset by the expected rake and no longer bottoms out at 0. Compare it
-//! against the raked game's own floor, or solve rake-free to check convergence.
+//! the bare sum would sit below 0 by the expected rake. A raked game therefore reports
+//! [`crate::game::Game::zero_sum`] `false` and is measured as NashConv, below.
 //!
 //! # NashConv, when the game is general-sum
 //!

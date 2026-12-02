@@ -44,8 +44,9 @@
 //! ```
 //!
 //! That zero-sum property is what makes `best_response(0) + best_response(1)` a valid
-//! exploitability measure (it is exactly 0 at Nash). A raked game is only constant-sum;
-//! see [`Game::normalizer`] and `br::exploitability` for the consequence.
+//! exploitability measure (it is exactly 0 at Nash). A raked game is not zero-sum
+//! (the utilities sum to minus the rake), so it reports [`Game::zero_sum`] `false` and
+//! `br::exploitability` measures it as NashConv instead.
 //!
 //! # General-sum games
 //!
@@ -182,10 +183,10 @@ pub trait Game {
     /// Whether every terminal is exactly zero-sum per joint combo pair, i.e. whether
     /// the convention in the module docs actually holds.
     ///
-    /// `true` for every chip game, including a raked one — rake makes the sum a
-    /// negative *constant*, which `br::exploitability` still handles by comparing
-    /// against that floor. `false` only for a genuinely general-sum payoff map, where
-    /// the two utilities sum to something that varies across terminals. The default is
+    /// `true` for a rake-free chip game. `false` for a raked one (the utilities sum to
+    /// minus a rake that varies with the pot) and for a genuinely general-sum payoff
+    /// map such as ICM, where the two utilities sum to something that varies across
+    /// terminals. The default is
     /// `true`, so an existing implementation keeps the exploitability it always had,
     /// bit for bit.
     ///

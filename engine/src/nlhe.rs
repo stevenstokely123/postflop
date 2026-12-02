@@ -77,10 +77,10 @@
 //! numbers reduce to `win = P/2`, `lose = -P/2`. The general form is used anyway: it
 //! costs nothing and does not assume the tree only ever builds matched terminals.
 //!
-//! **Rake makes the game constant-sum, not zero-sum**: the two utilities sum to
-//! `-rake` instead of `0`, so `br::exploitability` is offset by the expected rake and
-//! no longer bottoms out at zero. Measure convergence against that shifted baseline, or
-//! solve rake-free. The milestone tests are rake-free.
+//! **Rake makes the game non-zero-sum**: the two utilities sum to `-rake` instead of
+//! `0`. [`Game::zero_sum`] therefore returns `false` for a raked game, and
+//! `br::exploitability` reports NashConv (each player's best response minus their own
+//! EV), which still bottoms out at exactly zero. The milestone tests are rake-free.
 //!
 //! # Tournament payoffs (ICM), and why they are general-sum
 //!
@@ -778,7 +778,13 @@ impl Game for NlheGame {
         // An ICM spot is general-sum: the frozen field trades equity with the pair
         // whenever chips move, by a different amount at every terminal and not always
         // in the same direction. See the module docs.
-        self.icm.is_none()
+        //
+        // A raked spot is not zero-sum either: the utilities sum to `-rake`, and the
+        // rake differs from pot to pot. Reporting `false` makes exploitability subtract
+        // each player's own EV (NashConv), which is >= 0 and exactly 0 at Nash, instead
+        // of the bare best-response sum, which sits below zero by the expected rake and
+        // would stop a solve with a percent-of-pot target almost immediately.
+        self.icm.is_none() && self.cfg.rake.percent == 0.0
     }
 
     fn locked_strategy(&self, node: u32) -> Option<&[f32]> {
@@ -1658,6 +1664,30 @@ mod tests {
         let (v0, v1) = (s.expected_value(0), s.expected_value(1));
         println!("raked EV: OOP {v0:.6} IP {v1:.6} sum {:.6} (negative = rake paid)", v0 + v1);
         assert!(v0 + v1 < -0.1, "raked values should sum to minus the expected rake");
+    }
+
+    /// With rake, exploitability is NashConv: never negative, and shrinking as the
+    /// solve converges. (The bare best-response sum sits below zero by the expected
+    /// rake, which made a percent-of-pot target stop the solve almost at once.)
+    #[test]
+    fn raked_exploitability_is_nashconv() {
+        let mut cfg = milestone3_cfg();
+        cfg.rake = crate::config::Rake { percent: 5.0, cap: 0.0 };
+        assert!(!NlheGame::new(&cfg).expect("builds").zero_sum(), "a raked game is not zero-sum");
+
+        let (early, _) = solve(&cfg, 20, 0);
+        let (late, _) = solve(&cfg, 2_000, 0);
+        let (e, l) = (early.exploitability(), late.exploitability());
+        println!("raked NashConv: 20 iters {:.4}% of pot, 2000 iters {:.4}% of pot", e.pct_of_pot, l.pct_of_pot);
+        for r in [e, l] {
+            assert!(r.gain[0] >= -1e-3 && r.gain[1] >= -1e-3, "gains must be non-negative: {:?}", r.gain);
+            assert!(r.chips >= -1e-3, "NashConv must be non-negative: {}", r.chips);
+        }
+        assert!(l.chips < e.chips, "more iterations must converge further: {} -> {}", e.chips, l.chips);
+        assert!(l.pct_of_pot < 1.0, "2000 iterations should be well converged: {}%", l.pct_of_pot);
+
+        // Rake-free, the same spot is still zero-sum.
+        assert!(NlheGame::new(&milestone3_cfg()).expect("builds").zero_sum());
     }
 
     #[test]
